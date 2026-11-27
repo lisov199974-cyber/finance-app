@@ -484,6 +484,7 @@ const CAT_CONFIG = {
 const catEmoji = c => CAT_CONFIG[c?.toLowerCase()]?.icon || '💳';
 const catColor = c => CAT_CONFIG[c?.toLowerCase()]?.color || '#636366';
 const barColor = pct => pct >= 100 ? '#ff453a' : pct >= 85 ? '#ffd60a' : '#30d158';
+const categoryLabel = c => c === 'подписки' ? 'Подписки' : c;
 const escHtml = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pad2 = n => (n < 10 ? '0' : '') + n;
 const dayKey = d => d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
@@ -611,15 +612,23 @@ function daysLeft() {
   return diff + ' дн';
 }
 
+function periodBudgetItems(items, expenses) {
+  const charges = (expenses || []).filter(e => e.subscription_id && !e.hidden);
+  const sum = charges.reduce((total, e) => total + Number(e.amount), 0);
+  const result = items.filter(b => b.key.toLowerCase() !== 'подписки');
+  if (sum > 0) result.push({ key: 'подписки', value: sum });
+  return result;
+}
+
 async function loadHome() {
   document.getElementById('home-month').textContent = periodLabel();
   await syncSubscriptions();
   const [{ data: expenses }, { data: budget }] = await Promise.all([
-    sb.from('expenses').select('*').gte('date', periodStart()),
+    sb.from('expenses').select('*').gte('date', periodStart()).lt('date', periodBounds().end.toISOString()),
     sb.from('budget').select('*')
   ]);
 
-  const budgetItems = (budget||[]).filter(b => b.key !== '__income__' && b.key !== '__from_savings__' && b.key !== '__period__');
+  const budgetItems = periodBudgetItems((budget||[]).filter(b => b.key !== '__income__' && b.key !== '__from_savings__' && b.key !== '__period__'), expenses);
   const savingsBonus = (budget||[]).find(b => b.key === '__from_savings__')?.value || 0;
   const budgetPeriod = (budget||[]).find(b => b.key === '__period__')?.value;
   const currentPeriod = new Date(periodStart()).getTime();
@@ -659,7 +668,7 @@ async function loadHome() {
       '<div class="budget-bar-fill' + (over ? ' striped' : '') + '" style="width:' + pPct + '%;background:' + color + '"></div>' +
       (fPct > 0 ? '<div class="budget-bar-fill planned" style="left:' + pPct + '%;width:' + fPct + '%;background-color:' + color + '"></div>' : '') +
       '<div class="budget-bar-content">' +
-        '<div class="budget-bar-left"><span class="budget-bar-icon">' + catEmoji(cat) + '</span><span class="budget-bar-name">' + escHtml(cat) + (over ? ' ⚠️' : '') + '</span></div>' +
+        '<div class="budget-bar-left"><span class="budget-bar-icon">' + catEmoji(cat) + '</span><span class="budget-bar-name">' + escHtml(categoryLabel(cat)) + (over ? ' ⚠️' : '') + '</span></div>' +
         '<div><div class="budget-bar-spent">' + money(paid) + '</div>' + (sub ? '<div class="budget-bar-plan">' + sub + '</div>' : '') + '</div>' +
       '</div></div>';
   };
@@ -667,7 +676,7 @@ async function loadHome() {
   const expRow = e =>
     '<div class="expense-item tap' + (isFuture(e) ? ' future' : '') + '" onclick="openExpense(\'' + e.id + '\')">' +
       '<div class="exp-icon" style="background:' + catColor(e.category) + '18;">' + catEmoji(e.category) + '</div>' +
-      '<div><div class="exp-name">' + escHtml(e.category) + '</div>' +
+      '<div><div class="exp-name">' + escHtml(categoryLabel(e.category)) + '</div>' +
         '<div class="exp-cat">' + (isFuture(e) ? 'спишется ' : '') + shortDate(e.date) + (e.subscription_id ? ' · 🔁 подписка' : '') + '</div>' +
         (e.note ? '<div class="exp-note">' + escHtml(e.note) + '</div>' : '') + '</div>' +
       '<div class="exp-amount">-' + money(e.amount) + '</div>' +
@@ -880,7 +889,7 @@ async function doSaveExpense(amount, category, note, date) {
 async function checkLimit(category) {
   const { data: lim } = await sb.from('limits').select('amount').eq('category', category).single();
   if (!lim) return;
-  const { data: fact } = await sb.from('expenses').select('amount').eq('category', category).gte('date', periodStart());
+  const { data: fact } = await sb.from('expenses').select('amount').eq('category', category).gte('date', periodStart()).lt('date', periodBounds().end.toISOString());
   const spent = (fact||[]).reduce((s,e) => s + e.amount, 0);
   if (spent > lim.amount) toast(`⚠️ Лимит «${category}» превышен на ${money(spent - lim.amount)}`, 'error');
 }
@@ -1051,10 +1060,10 @@ async function loadBudget() {
   await syncSubscriptions();
   const [{ data: budget }, { data: expenses }] = await Promise.all([
     sb.from('budget').select('*'),
-    sb.from('expenses').select('*').gte('date', periodStart())
+    sb.from('expenses').select('*').gte('date', periodStart()).lt('date', periodBounds().end.toISOString())
   ]);
   const income = (budget||[]).find(b => b.key === '__income__')?.value || 0;
-  const items = (budget||[]).filter(b => b.key !== '__income__' && b.key !== '__period__' && b.key !== '__from_savings__');
+  const items = periodBudgetItems((budget||[]).filter(b => b.key !== '__income__' && b.key !== '__period__' && b.key !== '__from_savings__'), expenses);
   const factByCat = {};
   (expenses||[]).filter(e => !e.hidden).forEach(e => { factByCat[e.category] = (factByCat[e.category]||0) + e.amount; });
   const totalSpent = Object.values(factByCat).reduce((s,v)=>s+v,0);
@@ -1065,7 +1074,7 @@ async function loadBudget() {
         <div class="metric"><div class="metric-label">Остаток</div><div class="metric-value" style="color:${income-totalSpent>=0?'var(--green)':'var(--red)'}">${money(income-totalSpent)}</div></div>
       </div>
       <div class="section-title">По категориям</div>
-      ${items.map(b => { const spent = factByCat[b.key]||0; const pct = b.value > 0 ? Math.round(spent/b.value*100) : 0; const col = barColor(pct); return `<div class="budget-bar-item"><div class="budget-bar-fill${pct>=100?' striped':''}" style="width:${Math.min(pct,100)}%;background:${col}"></div><div class="budget-bar-content"><div class="budget-bar-left"><span class="budget-bar-icon">${catEmoji(b.key)}</span><span class="budget-bar-name">${b.key}${pct>=100?' ⚠️':''}</span></div><div><div class="budget-bar-spent">${money(spent)}</div><div class="budget-bar-plan">из ${money(b.value)}</div></div></div></div>`; }).join('')}` :
+      ${items.map(b => { const spent = factByCat[b.key]||0; const pct = b.value > 0 ? Math.round(spent/b.value*100) : 0; const col = barColor(pct); return `<div class="budget-bar-item"><div class="budget-bar-fill${pct>=100?' striped':''}" style="width:${Math.min(pct,100)}%;background:${col}"></div><div class="budget-bar-content"><div class="budget-bar-left"><span class="budget-bar-icon">${catEmoji(b.key)}</span><span class="budget-bar-name">${escHtml(categoryLabel(b.key))}${pct>=100?' ⚠️':''}</span></div><div><div class="budget-bar-spent">${money(spent)}</div><div class="budget-bar-plan">из ${money(b.value)}</div></div></div></div>`; }).join('')}` :
     '<div class="empty"><div class="empty-icon">📅</div><div class="empty-text">Бюджет не настроен</div></div>'}
     <div style="margin:12px 0 0;"><button class="btn btn-secondary" onclick="openBudgetModal(${income}, ${JSON.stringify(items).replace(/"/g,'&quot;')})">${items.length ? '✏️ Изменить бюджет' : '+ Настроить бюджет'}</button></div>`;
 }
@@ -1313,7 +1322,7 @@ function nextChargeDate(sub) {
     if (sub.period === 'year' && first.getMonth() + 1 !== Number(sub.billing_month)) continue;
     const lastDay = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
     const d = new Date(first.getFullYear(), first.getMonth(), Math.min(Number(sub.billing_day), lastDay), 12);
-    if (d >= today) return d;
+    if (d >= today && (!sub.start_date || dayKey(d) >= sub.start_date)) return d;
   }
   return null;
 }
@@ -1323,19 +1332,49 @@ async function syncSubscriptions() {
   if (_subsSync) return _subsSync;
   _subsSync = (async () => {
     try {
-      const { data: subs, error } = await sb.from('subscriptions').select('*').eq('active', true);
-      if (error || !subs || !subs.length) return;
       const { start, end } = periodBounds();
+      const [subscriptions, charges] = await Promise.all([
+        sb.from('subscriptions').select('*'),
+        sb.from('expenses').select('*').not('subscription_id', 'is', null)
+          .gte('date', start.toISOString()).lt('date', end.toISOString())
+      ]);
+      if (subscriptions.error || charges.error) throw subscriptions.error || charges.error;
+      const existing = new Map(charges.data.map(e => [e.charge_key, e]));
       const rows = [];
-      subs.forEach(s => chargeDatesInRange(s, start, end).forEach(dt => {
-        if (s.start_date && dayKey(dt) < s.start_date) return;
-        rows.push({ amount: Number(s.amount), category: (s.category || 'подписки').toLowerCase(), date: dt.toISOString(),
-          note: s.name, subscription_id: s.id, charge_key: s.id + '_' + dayKey(dt) });
-      }));
-      if (rows.length) await sb.from('expenses').upsert(rows, { onConflict: 'charge_key', ignoreDuplicates: true });
-    } catch (e) { console.warn('subs sync', e); }
+      const obsolete = [];
+      for (const sub of subscriptions.data) {
+        const expected = new Set();
+        if (sub.active) {
+          for (const date of chargeDatesInRange(sub, start, end)) {
+            if (sub.start_date && dayKey(date) < sub.start_date) continue;
+            const key = sub.id + '_' + dayKey(date);
+            expected.add(key);
+            const old = existing.get(key);
+            if (!old || old.category !== 'подписки' || old.note !== sub.name || Number(old.amount) !== Number(sub.amount)) {
+              rows.push({ charge_key: key, subscription_id: sub.id, category: 'подписки',
+                amount: Number(sub.amount), note: sub.name, date: date.toISOString() });
+            }
+          }
+        }
+        for (const old of charges.data.filter(e => e.subscription_id === sub.id)) {
+          if (expected.has(old.charge_key)) continue;
+          if (sub.active || isFuture(old)) obsolete.push(old.id);
+          else if (old.category !== 'подписки') rows.push({ charge_key: old.charge_key,
+            subscription_id: sub.id, category: 'подписки', amount: old.amount, note: old.note, date: old.date });
+        }
+      }
+      if (rows.length) {
+        const { error } = await sb.from('expenses').upsert(rows, { onConflict: 'charge_key', defaultToNull: false });
+        if (error) throw error;
+      }
+      if (obsolete.length) {
+        const { error } = await sb.from('expenses').delete().in('id', obsolete);
+        if (error) throw error;
+      }
+      return true;
+    } catch (e) { toast('Не удалось обновить подписки. Открой вкладку ещё раз.', 'error'); return false; }
   })();
-  try { await _subsSync; } finally { _subsSync = null; }
+  try { return await _subsSync; } finally { _subsSync = null; }
 }
 
 const monthlyEq = s => s.period === 'year' ? Number(s.amount) / 12 : Number(s.amount);
@@ -1348,7 +1387,8 @@ async function loadSubs() {
     sb.from('subscriptions').select('*').order('active', { ascending: false }).order('billing_day'),
     sb.from('expenses').select('amount,date,hidden,subscription_id').not('subscription_id', 'is', null).gte('date', start.toISOString()).lt('date', end.toISOString())
   ]);
-  const list = subs || [];
+  if (!subs || !charges) { document.getElementById('subs-content').innerHTML = '<button class="btn btn-secondary" onclick="loadSubs()">Повторить загрузку подписок</button>'; return; }
+  const list = subs.sort((a, b) => Number(b.active) - Number(a.active) || nextChargeDate(a) - nextChargeDate(b));
   const active = list.filter(s => s.active);
   const perMonth = active.reduce((s, x) => s + monthlyEq(x), 0);
   const ch = (charges||[]).filter(c => !c.hidden);
@@ -1368,8 +1408,8 @@ async function loadSubs() {
     (list.length ? list.map(s => {
       const nx = s.active ? nextChargeDate(s) : null;
       return '<div class="sub-card' + (s.active ? '' : ' paused') + '" onclick="openSubForm(\'' + s.id + '\')">' +
-        '<div class="sub-icon">' + catEmoji(s.category) + '</div>' +
-        '<div style="min-width:0"><div class="sub-name">' + escHtml(s.name) + '</div>' +
+        '<div class="sub-icon">' + catEmoji('подписки') + '</div>' +
+        '<div style="min-width:0"><div class="sub-name">' + escHtml(s.name) + ' ✎</div>' +
           '<div class="sub-meta">' + (s.active ? subSchedule(s) + (nx ? ' · след. ' + shortDate(nx) : '') : '⏸ на паузе') + '</div></div>' +
         '<div class="sub-amount">' + money(s.amount) + '<small>' + (s.period === 'year' ? '≈ ' + money(monthlyEq(s)) + '/мес' : 'в месяц') + '</small></div>' +
       '</div>';
@@ -1380,9 +1420,8 @@ async function loadSubs() {
 let _editingSub = null;
 async function openSubForm(id) {
   let s = { name: '', amount: '', billing_day: new Date().getDate(), period: 'month', billing_month: new Date().getMonth() + 1, category: 'подписки', active: true };
-  if (id) { const { data } = await sb.from('subscriptions').select('*').eq('id', id).single(); if (data) s = data; }
+  if (id) { const { data } = await sb.from('subscriptions').select('*').eq('id', id).single(); if (!data) { toast('Не удалось открыть подписку', 'error'); return; } s = data; }
   _editingSub = id ? s : null;
-  if (!allCategories.length) await loadCategories();
   document.getElementById('modal-savings-title').textContent = id ? 'Подписка' : 'Новая подписка';
   document.getElementById('modal-savings-body').innerHTML =
     '<div class="form-group"><label class="form-label">Название</label><input class="form-input" id="sub-name" placeholder="Яндекс Плюс" value="' + escHtml(s.name) + '"></div>' +
@@ -1396,7 +1435,6 @@ async function openSubForm(id) {
       '<div class="form-group" style="flex:1;display:' + (s.period === 'year' ? 'block' : 'none') + '" id="sub-month-wrap"><label class="form-label">Месяц</label><select class="form-input" id="sub-month" onchange="updateSubPastHint()">' +
         months.map((mn, i) => '<option value="' + (i + 1) + '"' + (i + 1 == s.billing_month ? ' selected' : '') + '>' + mn + '</option>').join('') + '</select></div>' +
     '</div>' +
-    '<div class="form-group"><label class="form-label">Категория</label><input class="form-input" id="sub-cat" list="cat-list" autocomplete="off" value="' + escHtml(s.category) + '"><div class="form-hint">Например: подписки, спортивный зал, связь, психолог</div></div>' +
     '<div id="sub-past"></div>' +
     '<button class="btn btn-primary" id="sub-save" onclick="saveSub()">Сохранить</button>' +
     (id ? '<button class="btn btn-secondary" onclick="toggleSubActive()">' + (s.active ? '⏸ Поставить на паузу' : '▶️ Возобновить') + '</button>' +
@@ -1418,10 +1456,10 @@ function subFromForm() {
   return {
     name: document.getElementById('sub-name').value.trim(),
     amount: parseFloat(document.getElementById('sub-amount').value),
-    billing_day: Math.max(1, Math.min(31, parseInt(document.getElementById('sub-day').value) || 1)),
+    billing_day: Number(document.getElementById('sub-day').value),
     period: window._subPeriod || 'month',
     billing_month: window._subPeriod === 'year' ? parseInt(document.getElementById('sub-month').value) : null,
-    category: (document.getElementById('sub-cat').value.trim() || 'подписки').toLowerCase()
+    category: 'подписки'
   };
 }
 
@@ -1441,13 +1479,14 @@ function updateSubPastHint() {
 async function saveSub() {
   const btn = document.getElementById('sub-save'); if (btn.disabled) return;
   const s = subFromForm();
-  if (!s.name || !s.amount) { toast('Заполни название и сумму', 'error'); return; }
+  if (!Number.isInteger(s.billing_day) || s.billing_day < 1 || s.billing_day > 31) { toast('Введи число списания от 1 до 31', 'error'); return; }
+  if (!s.name || !Number.isFinite(s.amount) || s.amount <= 0) { toast('Заполни название и сумму', 'error'); return; }
   btn.disabled = true; btn.style.opacity = '0.5'; btn.textContent = 'Сохранение...';
   let error;
   if (_editingSub) {
+    if (_editingSub.billing_day !== s.billing_day || _editingSub.billing_month !== s.billing_month || _editingSub.period !== s.period) s.start_date = dayKey(periodBounds().start);
     ({ error } = await sb.from('subscriptions').update(s).eq('id', _editingSub.id));
-    // будущие списания пересоздаём с новыми параметрами
-    if (!error) await sb.from('expenses').delete().eq('subscription_id', _editingSub.id).gt('date', new Date().toISOString());
+
   } else {
     const countPast = document.getElementById('sub-count-past')?.checked;
     s.start_date = countPast ? dayKey(periodBounds().start) : dayKey(new Date());
@@ -1456,7 +1495,7 @@ async function saveSub() {
   }
   if (error) { toast('Ошибка: ' + error.message, 'error'); btn.disabled = false; btn.style.opacity = '1'; btn.textContent = 'Сохранить'; return; }
   await sb.from('categories').upsert({ name: s.category }, { onConflict: 'name' });
-  closeModal('savings'); toast('Подписка сохранена ✓ — уже учтена в бюджете'); loadSubs();
+  closeModal('savings'); toast('Подписка сохранена'); await loadSubs();
 }
 
 async function toggleSubActive() {
