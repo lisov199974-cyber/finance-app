@@ -1020,21 +1020,63 @@ function parseExpenses(raw) {
 // Каждая строка — выпадающий список существующих категорий. Неизвестные подсвечены жёлтым,
 // чтобы название магазина не превращалось молча в новую категорию.
 function renderPhotoPreview() {
+  const byName = (a, b) => a.localeCompare(b, 'ru', { sensitivity: 'base' });
+  const sorted = [...allCategories].sort(byName);
   const unknown = photoExpenses.filter(e => !allCategories.includes(e.category)).length;
   document.getElementById('preview-items').innerHTML =
     (unknown ? '<div style="padding:10px 14px;font-size:12px;color:var(--amber);border-bottom:0.5px solid var(--border)">⚠️ ' + unknown + ' без знакомой категории — выбери из списка</div>' : '') +
     photoExpenses.map((e, i) => {
       const known = allCategories.includes(e.category);
-      const opts = (known ? '' : '<option value="' + escHtml(e.category) + '" selected>⚠️ ' + escHtml(e.category) + ' (новая)</option>') +
-        allCategories.map(c => '<option value="' + escHtml(c) + '"' + (c === e.category ? ' selected' : '') + '>' + catEmoji(c) + ' ' + escHtml(c) + '</option>').join('');
+      const names = known ? sorted : [...sorted, e.category].sort(byName);
+      const opts = names.map(c => '<option value="' + escHtml(c) + '"' +
+        (c === e.category ? ' selected' : '') + '>' +
+        (!known && c === e.category ? '⚠️ ' + escHtml(c) + ' (новая)' : catEmoji(c) + ' ' + escHtml(c)) +
+        '</option>').join('') + '<option value="">＋ Добавить категорию…</option>';
       return '<div class="preview-item" style="flex-direction:column;gap:6px;' + (known ? '' : 'background:rgba(255,214,10,0.07);') + '">' +
         '<div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text2)"><span>' + escHtml(e.original) + '</span>' +
           '<button class="preview-del" onclick="photoExpenses.splice(' + i + ',1);renderPhotoPreview()">×</button></div>' +
         '<div style="display:flex;gap:8px;align-items:center">' +
-          '<select class="preview-select" onchange="photoExpenses[' + i + '].category=this.value;renderPhotoPreview()">' + opts + '</select>' +
+          '<select class="preview-select" aria-label="Категория покупки" onchange="choosePhotoCategory(' + i + ',this)">' + opts + '</select>' +
           '<input value="' + e.amount + '" step="0.01" onchange="photoExpenses[' + i + '].amount=parseFloat(this.value)||0" type="number" inputmode="decimal">' +
         '</div></div>';
     }).join('');
+}
+
+function choosePhotoCategory(index, select) {
+  const expense = photoExpenses[index];
+  if (select.value) {
+    expense.category = select.value;
+    renderPhotoPreview();
+    return;
+  }
+  select.value = expense.category;
+  document.getElementById('modal-savings-title').textContent = 'Новая категория';
+  const body = document.getElementById('modal-savings-body');
+  body.innerHTML = '<form><label class="form-label" for="photo-cat-name">Название категории</label>' +
+    '<input id="photo-cat-name" class="form-input" required autocomplete="off">' +
+    '<button type="submit" class="btn btn-primary" style="margin-top:12px">Добавить</button></form>';
+  const input = body.querySelector('input');
+  const button = body.querySelector('button');
+  body.querySelector('form').onsubmit = async event => {
+    event.preventDefault();
+    const name = input.value.trim().toLowerCase();
+    if (!name || button.disabled) return;
+    button.disabled = true;
+    try {
+      if (!allCategories.includes(name)) {
+        const { error } = await sb.from('categories').upsert({ name }, { onConflict: 'name' });
+        if (error) throw error;
+        if (!allCategories.includes(name)) allCategories.push(name);
+      }
+      expense.category = name;
+      renderPhotoPreview();
+      if (body.contains(input)) closeModal('savings');
+    } catch {
+      toast('Не удалось сохранить категорию. Попробуй ещё раз.', 'error');
+    } finally { button.disabled = false; }
+  };
+  openModal('savings');
+  input.focus();
 }
 
 async function savePhotoExpenses() {
