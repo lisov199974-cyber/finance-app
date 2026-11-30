@@ -270,7 +270,7 @@
           <div id="upload-area" class="upload-area" onclick="document.getElementById('file-input').click()">
             <div class="upload-icon">📷</div>
             <div class="upload-text">Нажми чтобы загрузить скриншот</div>
-            <div class="upload-hint">Claude распознает все списания автоматически</div>
+            <div class="upload-hint">Проверь найденные списания перед сохранением</div>
           </div>
           <input type="file" id="file-input" accept="image/*" style="display:none" onchange="handlePhoto(this)">
           <div id="photo-preview-img" style="display:none;margin-bottom:12px;">
@@ -285,7 +285,7 @@
             <button class="btn btn-secondary" onclick="cancelPhoto()">Отмена</button>
           </div>
           <div id="photo-loading" style="display:none">
-            <div class="loader"><div class="spin"></div>Claude анализирует скриншот...</div>
+            <div class="loader"><div class="spin"></div><span id="photo-status">Распознаём скриншот…</span></div>
           </div>
         </div>
       </div>
@@ -896,55 +896,101 @@ async function checkLimit(category) {
 
 let photoExpenses = [];
 
+async function prepareScreenshot(file) {
+  const img = new Image();
+  const source = URL.createObjectURL(file);
+  try {
+    img.src = source;
+    await img.decode();
+    const scale = Math.min(1, 3200 / Math.max(img.width, img.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.width * scale));
+    canvas.height = Math.max(1, Math.round(img.height * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.91);
+  } finally { URL.revokeObjectURL(source); }
+}
+
+function readDebitLines(text) {
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const entries = [];
+  const amountPattern = /[−–—-]\s*(\d+(?:[ \u00a0]\d{3})*(?:[.,]\d{1,2})?)\s*(?:₽|руб\.?|р\.?|P|RUB)?$/i;
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].match(amountPattern);
+    if (!match) continue;
+    const label = lines[i].slice(0, match.index).trim() || lines[i - 1] || '';
+    if (/между (?:своими )?сч[её]тами|перевод себе/i.test(label + ' ' + (lines[i + 1] || ''))) continue;
+    const amount = Number(match[1].replace(/\s/g, '').replace(',', '.'));
+    if (amount > 0) entries.push({merchant: label, category: 'прочее', amount});
+  }
+  return entries;
+}
+
+async function recognizeLocally(image) {
+  if (!window.Tesseract) await new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js';
+    script.onload = resolve;
+    script.onerror = () => reject(new Error('Не удалось загрузить распознавание. Проверь интернет и повтори.'));
+    document.head.appendChild(script);
+  });
+  const worker = await Tesseract.createWorker('rus+eng');
+  try {
+    const result = await worker.recognize(image);
+    return readDebitLines(result.data.text);
+  } finally { await worker.terminate(); }
+}
+
 async function handlePhoto(input) {
-  if (!input.files[0]) return;
-  document.getElementById('photo-result').style.display = 'none';
-  document.getElementById('photo-loading').style.display = 'flex';
-  document.getElementById('upload-area').style.display = 'none';
   const file = input.files[0];
-  const reader = new FileReader();
-  reader.onload = async e => {
-    const base64 = e.target.result.split(',')[1];
-    document.getElementById('screenshot-img').src = e.target.result;
-    document.getElementById('photo-preview-img').style.display = 'block';
+  if (!file) return;
+  input.value = '';
+  photoExpenses = [];
+  const el = id => document.getElementById(id);
+  el('photo-result').style.display = 'none';
+  el('photo-loading').style.display = 'flex';
+  el('upload-area').style.display = 'none';
+  el('photo-status').textContent = 'Распознаём скриншот…';
+  try {
+    let image;
+    try { image = await prepareScreenshot(file); }
+    catch { throw new Error('Не удалось открыть изображение. Выбери скриншот в PNG или JPEG.'); }
+    el('screenshot-img').src = image;
+    el('photo-preview-img').style.display = 'block';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000);
+    let parsed;
     try {
-      const res = await fetch('https://finance-ocr.lisov199974.workers.dev/', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ image: base64, mediaType: file.type }) });
-      const raw = await res.text();
-      console.log('OCR ответ воркера:', raw);
-      const parsed = parseExpenses(raw);
-      if (!parsed.length) {
-        document.getElementById('photo-loading').style.display = 'none';
-        document.getElementById('upload-area').style.display = 'block';
-        document.getElementById('photo-preview-img').style.display = 'none';
-        toast('Не распознано. Воркер вернул: ' + raw.slice(0, 120), 'error');
-        return;
-      }
-      const { data: merchants } = await sb.from('merchant_map').select('*');
-      const mMap = {}; (merchants||[]).forEach(m => mMap[m.merchant.trim().toLowerCase()] = m.category.trim().toLowerCase());
-      photoExpenses = parsed.map(e => {
-        const orig = String(e.category || e.name || e.merchant || 'прочее').trim();
-        return { amount: parseFloat(e.amount) || 0, original: orig, category: mMap[orig.toLowerCase()] || orig.toLowerCase() };
-      }).filter(e => e.amount > 0);
-      if (!photoExpenses.length) {
-        document.getElementById('photo-loading').style.display = 'none';
-        document.getElementById('upload-area').style.display = 'block';
-        document.getElementById('photo-preview-img').style.display = 'none';
-        toast('Суммы не найдены в ответе', 'error');
-        return;
-      }
-      if (!allCategories.length) await loadCategories();
-      renderPhotoPreview();
-      document.getElementById('photo-loading').style.display = 'none';
-      document.getElementById('photo-result').style.display = 'block';
-    } catch(err) {
-      document.getElementById('photo-loading').style.display = 'none';
-      document.getElementById('upload-area').style.display = 'block';
-      document.getElementById('photo-preview-img').style.display = 'none';
-      console.error('OCR ошибка:', err);
-      toast('Ошибка: ' + err.message, 'error');
+      const res = await fetch('https://finance-ocr.lisov199974.workers.dev/', {
+        method: 'POST', signal: controller.signal, headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({image: image.split(',')[1], mediaType:'image/jpeg'})
+      });
+      if (!res.ok) throw new Error('OCR недоступно');
+      parsed = parseExpenses(await res.text()).filter(e => e && Number.isFinite(Number(e.amount)) && Number(e.amount) > 0);
+    } catch { parsed = []; }
+    finally { clearTimeout(timer); }
+    if (!parsed.length) {
+      el('photo-status').textContent = 'Распознаём текст на устройстве…';
+      parsed = await recognizeLocally(image);
     }
-  };
-  reader.readAsDataURL(file);
+    if (!parsed.length) throw new Error('Списаний не найдено. Проверь, что видны названия и суммы со знаком минус.');
+    const { data: merchants } = await sb.from('merchant_map').select('*');
+    const mappings = new Map((merchants || []).map(m => [m.merchant.trim().toLowerCase(), m.category]));
+    photoExpenses = parsed.map(e => {
+      const original = String(e.merchant || e.name || e.category || 'прочее').trim();
+      const category = mappings.get(original.toLowerCase()) || e.category || 'прочее';
+      return {original, category: category.trim().toLowerCase(), amount: Number(e.amount)};
+    });
+    if (!allCategories.length) await loadCategories();
+    renderPhotoPreview();
+    el('photo-result').style.display = 'block';
+  } catch (err) {
+    cancelPhoto();
+    toast(err.message || 'Не удалось распознать скриншот', 'error');
+  } finally { el('photo-loading').style.display = 'none'; }
 }
 
 // Достаёт массив трат из ответа воркера в любом разумном формате:
@@ -986,7 +1032,7 @@ function renderPhotoPreview() {
           '<button class="preview-del" onclick="photoExpenses.splice(' + i + ',1);renderPhotoPreview()">×</button></div>' +
         '<div style="display:flex;gap:8px;align-items:center">' +
           '<select class="preview-select" onchange="photoExpenses[' + i + '].category=this.value;renderPhotoPreview()">' + opts + '</select>' +
-          '<input value="' + Math.round(e.amount) + '" onchange="photoExpenses[' + i + '].amount=parseFloat(this.value)||0" type="number" inputmode="decimal">' +
+          '<input value="' + e.amount + '" step="0.01" onchange="photoExpenses[' + i + '].amount=parseFloat(this.value)||0" type="number" inputmode="decimal">' +
         '</div></div>';
     }).join('');
 }
